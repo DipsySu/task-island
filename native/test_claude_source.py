@@ -51,6 +51,48 @@ class ClaudeTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(z))
         self.assertEqual(self.s.snapshot(), z)
 
+    def test_terminal_correction_survives_older_stream_replays_and_fork_removal(self):
+        streamed = self.response(usage={"input_tokens": 100, "output_tokens": 10}, stop_reason=None)
+        final = self.response(usage={"input_tokens": 70, "output_tokens": 26}, stop_reason="end_turn")
+        self.append(streamed)
+        self.assertEqual(self.s.snapshot()["today"]["total"], 110)
+        self.append(final)
+        fork = self.path.parent / self.tid / "subagents" / "agent-copy.jsonl"
+        self.append(streamed, fork)
+        self.s.discovered = 0
+        self.append(streamed)
+        expected = dict(input=70, output=26, total=96, cached=None, cacheWrite=None, reasoning=None)
+        for snapshot in (self.s.snapshot(), ClaudeSource(self.home).snapshot()):
+            self.assertEqual(snapshot["tasks"][0]["tokens"], expected)
+            self.assertTrue(all(r == expected for r in snapshot["periods"].values()))
+        fork.unlink()
+        self.s.discovered = 0
+        self.assertEqual(self.s.snapshot()["today"], expected)
+
+    def test_only_matching_details_enrich_a_measured_snapshot(self):
+        usage = {"input_tokens": 50, "output_tokens": 7}
+        self.append(self.response(usage=usage))
+        self.append(self.response(usage={"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 3}}))
+        # This is the same inclusive input, but a different uncached input measurement.
+        self.append(self.response(usage={"input_tokens": 40, "cache_read_input_tokens": 10, "output_tokens": 1},
+                                  stop_reason=None))
+        self.append(self.response(usage={"input_tokens": 50, "cache_creation_input_tokens": 0}))
+        expected = dict(input=50, output=7, total=57, cached=None, cacheWrite=0, reasoning=3)
+        self.assertEqual(self.s.snapshot()["today"], expected)
+        self.assertIsNone(normalized_usage({"output_tokens": 2, "output_tokens_details": {"thinking_tokens": 3}})["reasoning"])
+
+    def test_older_terminal_copy_cannot_overwrite_a_later_terminal_revision(self):
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        older = datetime.fromtimestamp(start.timestamp() - 10, timezone.utc).isoformat()
+        fork = self.path.parent / self.tid / "subagents" / "agent-copy.jsonl"
+        for path, stamp, amount in [(self.path, start.isoformat(), 7), (fork, older, 9)]:
+            self.append(dict(self.response(usage={"input_tokens": amount, "output_tokens": 1}),
+                             timestamp=stamp), path)
+        self.assertEqual(self.s.snapshot()["periods"]["all"]["total"], 8)
+        self.path.unlink()
+        self.s.discovered = 0
+        self.assertEqual(self.s.snapshot()["periods"]["all"]["total"], 10)
+
     def test_independent_subagent_owns_usage_without_extra_task(self):
         self.append(self.response())
         self.append(self.response("msg_2"), self.path.parent / self.tid / "subagents" / "agent-abc.jsonl")

@@ -158,7 +158,7 @@ class ProjectionTests(unittest.TestCase):
     def test_actual_hook_tied_to_open_call(self):
         from types import SimpleNamespace
         observed = []
-        def lookup(tid, turn, calls):
+        def lookup(tid, turn, calls, transcript=None):
             observed.append((tid, turn, set(calls)))
             return {"id": "opaque", "timestamp": self.now.timestamp()} if "outer" in calls else None
         with patch.dict("sys.modules", attention=SimpleNamespace(pending_request=lookup)):
@@ -204,7 +204,7 @@ class ProjectionTests(unittest.TestCase):
         self.item("custom_tool_call", call_id="outer", name="exec", input="private")
         self.age_file()
         self.make_history("inProgress")
-        def observer(tid, turn, calls):
+        def observer(tid, turn, calls, transcript=None):
             return {"id": "real-observer", "timestamp": self.stamp.timestamp()} if "outer" in calls else None
         with patch.dict("sys.modules", attention=SimpleNamespace(pending_request=observer)):
             self.assertEqual(self.c.snapshot()["tasks"][0]["requestId"], "real-observer")

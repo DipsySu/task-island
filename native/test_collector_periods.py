@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from collector import Collector
+from collector import Collector, HISTORY_VERSION, signature
 
 
 class HistoryWindowTests(unittest.TestCase):
@@ -55,6 +55,55 @@ class HistoryWindowTests(unittest.TestCase):
         usage = self.snap()
         self.assertEqual(usage["partialPeriods"], ["day", "week", "month", "all"])
         self.assertTrue(all(value is None for value in usage["periods"].values()))
+
+    def test_unmeasured_responses_are_independent_and_real_zero_is_measured(self):
+        tid, path = self.path()
+        def write(rid, raw):
+            self.event(path, self.now, "token_usage_record", thread_id=tid,
+                       turn_id="turn", response_id=rid, usage=raw)
+
+        write("a", {})
+        write("b", {"total_tokens": False, "input_tokens": -1})
+        first = self.snap()
+        self.assertIsNone(first["today"])
+        self.assertTrue(all(v is None for v in first["periods"].values()))
+        self.assertEqual(first["partialPeriods"], ["day", "week", "month", "all"])
+
+        write("a", {"total_tokens": 19, "input_tokens": 10, "output_tokens": 1})
+        mixed = self.snap()
+        self.assertEqual(self.amounts(mixed), [19] * 4)  # Keep the source-provided total.
+        self.assertEqual(mixed["partialPeriods"], first["partialPeriods"])
+        write("b", {"input_tokens": 0, "output_tokens": 0})
+        write("a", {})  # A replay cannot retract a measured response.
+        resolved = self.snap()
+        self.assertEqual(self.amounts(resolved), [19] * 4)
+        self.assertEqual(resolved["partialPeriods"], [])
+
+    def test_late_archive_measurement_keeps_first_date_across_cache_restart(self):
+        tid, path = self.path(True)
+        original = self.now - timedelta(days=40)
+        self.modern(path, original, 5, tid, "already-measured")
+        self.event(path, original, "token_usage_record", thread_id=tid, response_id="late", usage=None)
+        # An index written by the previous collector has no coverage information.
+        self.cache.mkdir()
+        old_day = dict(input=3, cached=0, output=2, reasoning=0, total=5, cacheWrite=0)
+        (self.cache / tid).write_text(json.dumps({"sig": signature(path), "days": {original.date().isoformat(): old_day}}))
+        before = self.snap()
+        self.assertEqual(self.amounts(before), [0, 0, 0, 5])
+        self.assertEqual(before["partialPeriods"], ["all"])
+        self.assertEqual(json.loads((self.cache / tid).read_text())["version"], HISTORY_VERSION)
+        with patch("collector.archived_days", side_effect=AssertionError("cold cache on restart")):
+            self.assertEqual(self.snap(Collector(self.home, self.cache)), before)
+
+        self.modern(path, self.now, 41, tid, "late")
+        self.modern(path, self.now, 41, tid, "late")
+        # Keep the file out of the live set, so the cold archive reader handles the backfill.
+        os.utime(path, (original.timestamp(), original.timestamp()))
+        self.collector.history.scanned = -1
+        after = self.snap()
+        self.assertEqual(self.amounts(after), [0, 0, 0, 46])
+        self.assertEqual(after["partialPeriods"], [])
+        self.assertEqual(self.snap(Collector(self.home, self.cache)), after)
 
     def test_archives_calendar_cache_restart_and_replacement(self):
         tid, old = self.path(True)

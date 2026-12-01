@@ -4,15 +4,16 @@ import json
 import os
 import subprocess
 import time
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from uuid import UUID
 
 from periods import WINDOWS, period_starts, period_totals
 
 FIELDS = ("input", "cached", "cacheWrite", "output", "reasoning", "total")
+Measurement = namedtuple("Measurement", FIELDS)
 ACTIVITY = {"Bash": "正在运行命令", "Read": "正在读取文件", "Glob": "正在查找文件",
             "Grep": "正在搜索代码", "Write": "正在编辑文件", "Edit": "正在编辑文件",
             "NotebookEdit": "正在编辑文件", "WebSearch": "正在查资料", "WebFetch": "正在查资料",
@@ -56,12 +57,15 @@ def normalized_usage(raw):
     reasoning = number("thinking_tokens", details) if isinstance(details, dict) else None
     inclusive = None if uncached is None else uncached + (read or 0) + (write or 0)
     total = None if inclusive is None or output is None else inclusive + output
+    if reasoning is not None and output is not None and reasoning > output:
+        reasoning = None
     return dict(input=inclusive, cached=read, cacheWrite=write, output=output, reasoning=reasoning, total=total)
 
 
 def totals(records):
     result = dict.fromkeys(FIELDS, 0)
-    for _, counters in records:
+    for record in records:
+        counters = record.usage
         for field in FIELDS:
             value = counters.get(field) if counters else None
             if value is None:
@@ -71,21 +75,72 @@ def totals(records):
     return result
 
 
-def record_usage(records, key, stamp, value):
+class ResponseUsage:
+    """Keep distinct native measurements, including their terminal marker, across transcript copies."""
+    def __init__(self, first, samples):
+        self.first = first
+        self.samples = samples
+
+    @classmethod
+    def from_message(cls, stamp, message):
+        value = normalized_usage(message.get("usage"))
+        samples = {}
+        if value is not None:
+            fields = Measurement(**value)
+            samples[(bool(message.get("stop_reason")), fields)] = stamp
+        return cls(stamp, samples)
+
+    @cached_property
+    def usage(self):
+        if not self.samples:
+            return None
+        if len(self.samples) == 1:
+            _, fields = next(iter(self.samples))
+            return fields._asdict()
+
+        def rank(item):
+            (terminal, fields), stamp = item
+            total = fields.total
+            # A finished response can revise its earlier estimate down. Without a
+            # terminal marker, copies can replay an earlier stream block much later.
+            return (total is not None, terminal, stamp if terminal else 0,
+                    total if total is not None else -1, sum(n is not None for n in fields),
+                    stamp, tuple(-1 if n is None else n for n in fields))
+
+        ordered = sorted(self.samples.items(), key=rank, reverse=True)
+        (_, fields), _ = ordered[0]
+        selected = fields._asdict()
+        for (_, other), _ in ordered[1:]:
+            other = other._asdict()
+            if selected["reasoning"] is None and selected["output"] is not None and other["output"] == selected["output"]:
+                selected["reasoning"] = other["reasoning"]
+            # Reuse cache details only when both snapshots agree on inclusive AND
+            # uncached input. Never add details from a different input estimate.
+            if selected["input"] is None or other["input"] != selected["input"]:
+                continue
+            cache_fields = ("cached", "cacheWrite")
+            if sum(selected[k] or 0 for k in cache_fields) != sum(other[k] or 0 for k in cache_fields):
+                continue
+            if any(selected[k] is not None and other[k] is not None and selected[k] != other[k] for k in cache_fields):
+                continue
+            for k in cache_fields:
+                if selected[k] is None and other[k] == 0:
+                    selected[k] = 0
+        return selected
+
+
+def record_usage(records, key, reading):
     previous = records.get(key)
     if previous is not None:
-        old_stamp, old = previous
-        stamp = min(old_stamp, stamp)
-        if old is not None:
-            combined = old.copy()
-            for field, amount in (value or {}).items():
-                if amount is not None and (old[field] is None or amount > old[field]):
-                    combined[field] = amount
-            value = combined
-    record = (stamp, value)
-    if record == previous:
-        return False
-    records[key] = record
+        first = min(previous.first, reading.first)
+        if first == previous.first and all(stamp <= previous.samples.get(sample, float("-inf"))
+                                           for sample, stamp in reading.samples.items()):
+            return False
+        samples = previous.samples.copy()
+        for sample, stamp in reading.samples.items():
+            samples[sample] = max(stamp, samples.get(sample, stamp))
+        reading = ResponseUsage(first, samples)
+    records[key] = reading
     return True
 
 
@@ -117,13 +172,12 @@ class History:
             keys = transcript.responses if rebuild else transcript.changed
             for key in keys:
                 before = self.records.get(key)
-                stamp, usage = transcript.responses[key]
-                if not record_usage(self.records, key, stamp, usage):
+                if not record_usage(self.records, key, transcript.responses[key]):
                     continue
                 new = self.records[key]
-                day = datetime.fromtimestamp(new[0]).date()
+                day = datetime.fromtimestamp(new.first).date()
                 if before:
-                    old_day = datetime.fromtimestamp(before[0]).date()
+                    old_day = datetime.fromtimestamp(before.first).date()
                     if day != old_day:
                         del self.buckets[old_day][key]
                         changed_days.add(old_day)
@@ -138,7 +192,7 @@ class History:
                 continue
             self.day_totals[day] = totals(rows)
             if self.day_totals[day]["total"] is None:
-                known = [r for r in rows if r[1] and r[1]["total"] is not None]
+                known = [r for r in rows if r.usage and r.usage["total"] is not None]
                 self.reported[day] = totals(known) if known else None
                 self.incomplete.add(day)
             else:
@@ -217,7 +271,7 @@ class Transcript:
         if kind == "assistant" and isinstance(msg, dict) and msg.get("model") != "<synthetic>":
             # Each streamed content block can repeat the exact same API usage.
             rid = msg.get("id") or row.get("requestId")
-            if isinstance(rid, str) and rid and record_usage(self.responses, rid, stamp, normalized_usage(msg.get("usage"))):
+            if isinstance(rid, str) and rid and record_usage(self.responses, rid, ResponseUsage.from_message(stamp, msg)):
                 self.changed.add(rid)
         if not self.primary or stamp < self.stamp:
             return
@@ -444,8 +498,8 @@ class ClaudeSource:
             if tid not in self.owner_totals:
                 merged = {}
                 for ledger in owners[tid]:
-                    for key, (when, counters) in ledger.responses.items():
-                        record_usage(merged, key, when, counters)
+                    for key, reading in ledger.responses.items():
+                        record_usage(merged, key, reading)
                 self.owner_totals[tid] = totals(merged.values()) if merged else None
             tasks.append({"id": tid, "name": name, "project": project, "status": state,
                           "activity": activity, "requestId": request,

@@ -25,6 +25,7 @@ FIELDS = {"input": "input_tokens", "cached": "cached_input_tokens",
 UUID_SUFFIX = re.compile(r'([0-9a-fA-F-]{36})\.jsonl$')
 STALE_RUNNING = 30 * 60
 RETAIN = 24 * 3600
+HISTORY_VERSION = 4
 
 
 def zeros():
@@ -38,6 +39,22 @@ def counts(raw):
     if "total_tokens" not in raw:
         result["total"] = result["input"] + result["output"]
     return result
+
+
+def response_counts(raw):
+    """A total is known when reported directly or when both its components exist."""
+    if not isinstance(raw, dict):
+        return None
+    def valid(key):
+        value = raw.get(key)
+        return type(value) is int and value >= 0
+    if valid("total_tokens"):
+        return counts(raw)
+    if valid("input_tokens") and valid("output_tokens"):
+        result = counts(raw)
+        result["total"] = result["input"] + result["output"]
+        return result
+    return None
 
 
 def add(target, delta):
@@ -200,6 +217,7 @@ class Rollout:
         self.cache_write_days = defaultdict(lambda: [0, 0])
         self.cache_write_all = [0, 0]
         self.seen = set()
+        self.unmeasured = {}  # response ID -> first event time, including after a day boundary
         self.baseline = self.baseline_write = None
         self.replayed_baseline = False
         self.provisional_write = defaultdict(lambda: [0, 0])
@@ -220,7 +238,6 @@ class Rollout:
         rid = payload.get("response_id") or (payload.get("turn_id"), when)
         if rid in self.seen:
             return
-        self.seen.add(rid)
         turn = payload.get("turn_id") or self.turn
         if turn not in self.modern_turns:
             self.modern_turns.add(turn)
@@ -236,8 +253,13 @@ class Rollout:
                         tracker[1] -= written
                 self.provisional.clear()
                 self.provisional_write.clear()
-        raw = payload.get("usage") or {}
-        delta = counts(raw)
+        raw = payload.get("usage")
+        delta = response_counts(raw)
+        if delta is None:
+            self.unmeasured.setdefault(rid, when)
+            return
+        self.seen.add(rid)
+        when = self.unmeasured.pop(rid, when)
         self.add_usage(when, delta)
         write = raw.get("cache_write_input_tokens")
         if type(write) is int and write >= 0:
@@ -493,7 +515,7 @@ class Rollout:
                 f.seek(max(0, self.position - 128))
                 self.tail = hashlib.sha256(f.read(min(128, self.position))).digest()
 
-    def task(self, now):
+    def task(self, now, transcript=None):
         pending = list(self.pending.items())
         if self.archived:
             return None
@@ -508,7 +530,7 @@ class Rollout:
         elif state == "running" and self.turn:
             try:
                 from attention import pending_request
-                observed = pending_request(self.tid, self.turn, self.active_calls)
+                observed = pending_request(self.tid, self.turn, self.active_calls, transcript=transcript)
             except (ImportError, OSError):
                 observed = None
             if observed:
@@ -521,6 +543,8 @@ class Rollout:
         tokens = self.usage.copy()
         if self.cache_write_all[0] and self.cache_write_all[0] == tokens["total"]:
             tokens["cacheWrite"] = self.cache_write_all[1]
+        if self.unmeasured and not tokens["total"]:
+            tokens = None
         return {"id": self.tid, "project": self.project, "name": self.name,
                 "status": state, "activity": text, "updatedAt": iso(stamp),
                 "requestId": request, "tokens": tokens}
@@ -531,6 +555,11 @@ def daily_usage(roll):
     for day, fields in roll.days.items():
         coverage, written = roll.cache_write_days.get(day, (0, 0))
         days[day] = {**fields, "cacheWrite": written if coverage == fields["total"] else None}
+    for when in roll.unmeasured.values():
+        day = datetime.fromtimestamp(when).date()
+        if day not in days:
+            days[day] = {**zeros(), "cacheWrite": None}
+        days[day]["partial"] = True
     return days
 
 
@@ -627,7 +656,7 @@ class CodexHistory:
         if self.cache:
             try:
                 data = json.loads((self.cache / tid).read_bytes())
-                if tuple(data["sig"]) == sig:
+                if data.get("version") == HISTORY_VERSION and tuple(data["sig"]) == sig:
                     days = {}
                     for key, row in data["days"].items():
                         if not isinstance(row, dict) or any(type(row[k]) is not int or row[k] < 0 for k in FIELDS):
@@ -644,7 +673,8 @@ class CodexHistory:
         try:
             self.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=self.cache, delete=False) as stream:
-                stream.write(json.dumps({"sig": sig, "days": {d.isoformat(): v for d, v in days.items()}}).encode())
+                record = {"version": HISTORY_VERSION, "sig": sig, "days": {d.isoformat(): v for d, v in days.items()}}
+                stream.write(json.dumps(record).encode())
             os.replace(stream.name, self.cache / tid)
         except OSError:
             pass  # The live projection also works when the cache directory is read-only.
@@ -692,16 +722,16 @@ class CodexHistory:
                 self.worker.start()
         values = period_totals({day: totals(rows) for day, rows in ledgers.items()}, now)
         starts = period_starts(now)
-        partial = []
-        if self.inventory_incomplete:
-            partial = list(starts)
-        elif missing:
-            latest = datetime.fromtimestamp(max(missing) / 1e9).date()
-            partial = [period for period, start in starts.items() if start is None or latest >= start]
-        if partial:
-            for period in partial:
-                if not values[period]["total"]:
-                    values[period] = None
+        unknown_dates = [day for day, rows in ledgers.items()
+                         if day <= starts["day"] and any(row.get("partial") for row in rows)]
+        if missing:
+            unknown_dates.append(datetime.fromtimestamp(max(missing) / 1e9).date())
+        latest = max(unknown_dates, default=None)
+        partial = [name for name, start in starts.items() if self.inventory_incomplete
+                   or (latest is not None and (start is None or latest >= start))]
+        for period in partial:
+            if not values[period]["total"]:
+                values[period] = None
         return values, partial
 
 
@@ -712,7 +742,7 @@ class Collector:
         if cache is None and (codex_home is None or self.home == Path.home() / ".codex"):
             zone = (os.environ.get("TZ") or str(Path("/etc/localtime").resolve())) + repr(time.tzname)
             key = hashlib.sha256((str(self.home) + zone).encode()).hexdigest()[:16]
-            cache = Path.home() / "Library/Caches/TaskIsland/codex-periods-v3" / key
+            cache = Path.home() / "Library/Caches/TaskIsland" / f"codex-periods-v{HISTORY_VERSION}" / key
         self.history = CodexHistory(self.home, cache)
         self.files = {}
         self.inventory = {}
@@ -807,7 +837,7 @@ class Collector:
                 self.inventory = self.discover(now)
                 self.discovered = clock
                 self.files = {k: v for k, v in self.files.items() if k in self.inventory}
-            total, rows, children = zeros(), {}, []
+            rows, children = {}, []
             live = {}
             for tid, (path, label, archived, _) in self.inventory.items():
                 roll = self.files.setdefault(tid, Rollout(tid))
@@ -817,7 +847,7 @@ class Collector:
                     continue
                 roll.name, roll.archived = label, archived
                 live[tid] = roll
-                task = roll.task(now)
+                task = roll.task(now, path)
                 if task is not None:
                     if not roll.hidden:
                         rows[tid] = task
@@ -852,6 +882,7 @@ class Collector:
             tasks.sort(key=lambda r: order[r["status"]])
             windows, partial = self.history.periods(live, now)
             day = windows["day"]
+            total = None
             if day:
                 total = {k: day[k] for k in FIELDS}
                 if day["total"] and day.get("cacheWrite") is not None:
