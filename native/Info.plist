@@ -7,10 +7,18 @@
 <key>CFBundleDisplayName</key><string>任务岛</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.11.0</string>
-<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleVersion</key><string>14</string>
 <key>LSMinimumSystemVersion</key><string>12.3</string>
 <key>NSLocalNetworkUsageDescription</key><string>连接你的来源 Mac，在刘海上显示 各 Agent 的活动、待确认请求和 Token 用量。</string>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSAppTransportSecurity</key>
+<dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+    <key>NSExceptionDomains</key>
+    <dict>
+        <key>100.64.0.0/10</key>
+        <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+    </dict>
+</dict>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><false/>

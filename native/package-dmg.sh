@@ -47,6 +47,8 @@ plist="$app/Contents/Info.plist"
 [[ $(plutil -extract CFBundleIdentifier raw "$plist") == local.prototype.task-island ]]
 [[ $(plutil -extract CFBundleShortVersionString raw "$plist") == "$version" ]]
 [[ $(plutil -extract CFBundleVersion raw "$plist") == "$build" ]]
+# Paired receivers use the source Mac's numeric Tailscale address.
+[[ $(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSExceptionDomains:100.64.0.0/10:NSExceptionAllowsInsecureHTTPLoads' "$plist") == true ]]
 [[ -s "$mountpoint/安装说明.txt" ]]
 for local_config in source.json connection.json bridge.json; do
     if [[ -e "$app/Contents/Resources/$local_config" ]]; then

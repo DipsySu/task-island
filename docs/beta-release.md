@@ -1,5 +1,7 @@
 这是供已配对 MacBook Air 测试的 macOS 通用安装包，支持 Apple 芯片和 Intel，最低系统版本为 macOS 12.3。
 
+Build 14 修复了已配对的 Air 升级后显示「来源离线」（`-1022`）的问题。应用现在可以使用已保存的 Tailscale IPv4 地址连接来源 Mac，无需重新配对。
+
 ### 在 Air 上更新
 
 1. 保持来源 Mac mini 在线，两台 Mac 都连接 Tailscale。
@@ -14,4 +16,4 @@
 - **授权提醒**　等 Mac mini 上的 Codex 出现待确认操作，观察 Air 是否只响一次。点「打开会话」会在来源 Mac mini 定位到对应对话。处理请求后，检查 Air 上的信封是否消失。
 - **Token 账本**　点开邮票账本，切日、周、月和累计，再点任一 Agent 看分项。Codex 后补的用量会入账，Claude 的终态修订会同步到总数与分项。Grok 和 Antigravity 的累计在历史上报不完整时显示「已计」。
 
-本次改动已在 Mac mini 验证。DMG 包含 Air 显示客户端，用量采集和授权观察由来源 Mac mini 上的服务完成。
+已在带刘海的 MacBook Air 上验证原配对重连、真实用量的四个周期，以及模拟待确认提醒的展开、收起和去重。DMG 包含 Air 显示客户端，用量采集和授权观察由来源 Mac mini 上的服务完成。
