@@ -1,0 +1,119 @@
+name: Build and release beta DMG
+
+on:
+  push:
+    tags: ['v*-beta.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-dmg-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the beta version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-beta\.([1-9][0-9]*)$ ]]
+          version="${BASH_REMATCH[1]}"
+          [[ "$(plutil -extract CFBundleShortVersionString raw native/Info.plist)" == "$version" ]]
+          [[ "$(plutil -extract CFBundleVersion raw native/Info.plist)" =~ ^[1-9][0-9]*$ ]]
+
+      - name: Run collector and alpha regression tests
+        run: |
+          python3 -m unittest discover -s native -p 'test_*.py'
+          python3 qa/alpha_contracts.py -v
+
+      - name: Build the universal app and verify the disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./native/build.sh
+          ./native/TaskIsland.app/Contents/MacOS/TaskIsland --check-layout
+          mkdir -p "$RUNNER_TEMP/beta"
+          dmg="TaskIsland-${GITHUB_REF_NAME#v}-universal.dmg"
+          ./native/package-dmg.sh "$RUNNER_TEMP/beta/$dmg"
+          cp docs/beta-release.md "$RUNNER_TEMP/beta/notes.md"
+          cd "$RUNNER_TEMP/beta"
+          shasum -a 256 "$dmg" > SHA256SUMS.txt
+
+      - name: Pass the verified image to the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: beta-dmg
+          path: ${{ runner.temp }}/beta/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: beta-dmg
+          path: beta
+
+      - name: Publish the prerelease
+        working-directory: beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          dmg="TaskIsland-${tag#v}-universal.dmg"
+          sha256sum --check SHA256SUMS.txt
+
+          if ! gh release view "$tag" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json"; then
+            gh release create "$tag" --draft --prerelease --latest=false --verify-tag \
+              --title "任务岛 ${tag#v}" --notes-file notes.md
+            gh release view "$tag" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json"
+          fi
+
+          release="$RUNNER_TEMP/release.json"
+          jq -e '.isPrerelease' "$release" > /dev/null
+          draft=$(jq -r '.isDraft' "$release")
+          has_asset() {
+            jq -e --arg name "$1" 'any(.assets[]; .name == $name)' "$release" > /dev/null
+          }
+
+          if ! has_asset "$dmg"; then
+            [[ "$draft" == true ]]
+            gh release upload "$tag" "$dmg"
+          fi
+          # A retry may find a complete DMG from the first attempt. Compute the
+          # checksum from the bytes actually hosted on this release.
+          published="$RUNNER_TEMP/release-assets"
+          mkdir -p "$published"
+          gh release download "$tag" --pattern "$dmg" --dir "$published"
+          (cd "$published" && sha256sum "$dmg") > "$published/expected.txt"
+          if ! has_asset "$dmg"; then
+            cmp SHA256SUMS.txt "$published/expected.txt"
+          fi
+          if has_asset SHA256SUMS.txt; then
+            gh release download "$tag" --pattern SHA256SUMS.txt --dir "$published"
+            cmp "$published/expected.txt" "$published/SHA256SUMS.txt"
+          else
+            [[ "$draft" == true ]]
+            cp "$published/expected.txt" "$published/SHA256SUMS.txt"
+            gh release upload "$tag" "$published/SHA256SUMS.txt"
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          fi
