@@ -1,0 +1,30 @@
+.DS_Store
+._*
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+dist/
+*.app/
+.build/
+DerivedData/
+*.zip
+*.log
+
+# Per-installation pairing, credentials and activity records
+.env
+.env.*
+!.env.example
+bridge.json
+connection.json
+source.json
+*.jsonl
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+
+# Local device captures
+/native/Mac-mini-*
+/native/Air-*
+/native/on-mac-*

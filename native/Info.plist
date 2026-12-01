@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>TaskIsland</string>
+<key>CFBundleIdentifier</key><string>local.prototype.task-island</string>
+<key>CFBundleName</key><string>Task Island</string>
+<key>CFBundleDisplayName</key><string>任务岛</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.10.0</string>
+<key>CFBundleVersion</key><string>12</string>
+<key>LSMinimumSystemVersion</key><string>12.3</string>
+<key>NSLocalNetworkUsageDescription</key><string>连接你的来源 Mac，在刘海上显示 各 Agent 的活动、待确认请求和 Token 用量。</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrefersDisplaySafeAreaCompatibilityMode</key><false/>
+</dict></plist>
